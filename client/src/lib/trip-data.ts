@@ -25,6 +25,8 @@ export type ItineraryItem = {
   kind: "food" | "culture" | "nature" | "shopping" | "stay";
   cost: number;
   stop: number;
+  lat?: number;
+  lng?: number;
 };
 
 export type ItineraryDay = {
@@ -194,4 +196,90 @@ export function currencySymbol(code: string) {
 
 export function formatMoney(amount: number, currency: string) {
   return `${currencySymbol(currency)}${amount.toLocaleString("en-US")}`;
+}
+export type OverpassPlace = {
+  name: string;
+  category: string;
+  latitude: number;
+  longitude: number;
+  displayName: string;
+};
+
+function mapCategoryToKind(category: string): ItineraryItem["kind"] {
+  if (["restaurant", "cafe", "fast_food", "bakery"].includes(category)) return "food";
+  if (["park", "garden", "nature_reserve", "peak", "beach", "waterfall", "viewpoint"].includes(category)) return "nature";
+  if (["mall", "supermarket", "department_store"].includes(category)) return "shopping";
+  return "culture";
+}
+
+export function buildItineraryFromPlaces(
+  places: OverpassPlace[],
+  profile: TripProfile,
+): ItineraryDay[] {
+  const numDays = Math.max(1, Math.min(profile.days, 10));
+  const timeSlots = ["09:30", "11:30", "14:00", "16:30", "19:30"];
+  const titleByKind: Record<ItineraryItem["kind"], string> = {
+    food: "Local dining",
+    culture: "Explore",
+    nature: "Outdoor pause",
+    shopping: "Local browse",
+    stay: "Stay",
+  };
+
+  // Deduplicate places by name so you don't visit the same spot twice
+  const uniquePlaces = Array.from(
+    new Map(places.map((p) => [p.name.toLowerCase(), p])).values(),
+  );
+
+  const preferredKinds = new Set(
+    profile.interests.map((interest) => {
+      if (interest === "Food") return "food";
+      if (interest === "Nature" || interest === "Adventure") return "nature";
+      if (interest === "Shopping") return "shopping";
+      return "culture";
+    }),
+  );
+
+  uniquePlaces.sort((a, b) => {
+    const aPreferred = preferredKinds.has(mapCategoryToKind(a.category) as "food" | "culture" | "nature" | "shopping");
+    const bPreferred = preferredKinds.has(mapCategoryToKind(b.category) as "food" | "culture" | "nature" | "shopping");
+    if (aPreferred === bPreferred) return 0;
+    return aPreferred ? -1 : 1;
+  });
+
+  // Build each day with up to 5 stops
+  const days: ItineraryDay[] = [];
+  let placeIndex = 0;
+
+  for (let d = 0; d < numDays; d++) {
+    const items: ItineraryItem[] = [];
+
+    for (let s = 0; s < timeSlots.length && placeIndex < uniquePlaces.length; s++) {
+      const place = uniquePlaces[placeIndex++];
+      const kind = mapCategoryToKind(place.category);
+      items.push({
+        time: timeSlots[s],
+        title: titleByKind[kind],
+        place: place.name,
+        duration: kind === "food" ? "01h 15m" : "01h 30m",
+        travelFromPrevious: s === 0 ? undefined : "15 min ride",
+        kind,
+        cost: kind === "food" ? 400 : 0,
+        stop: s + 1,
+        lat: place.latitude,
+        lng: place.longitude,
+      });
+    }
+
+    if (items.length === 0) break;
+
+    days.push({
+      label: `DAY ${String(d + 1).padStart(2, "0")}`,
+      date: `STOP ${d + 1} · ${profile.destination.toUpperCase()}`,
+      summary: `${items.length} real places around ${profile.destination}`,
+      items,
+    });
+  }
+
+  return days;
 }

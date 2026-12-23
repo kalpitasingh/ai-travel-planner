@@ -20,12 +20,14 @@ import RouteMap from "@/components/RouteMap";
 import TripPlanner from "@/components/TripPlanner";
 import {
   baseItinerary,
+  buildItineraryFromPlaces,
   defaultTripProfile,
   groupTravelers,
   rainItinerary,
   shortRouteItinerary,
   type ItineraryDay,
   type ItineraryItem,
+  type OverpassPlace,
   type TripProfile,
 } from "@/lib/trip-data";
 
@@ -73,8 +75,8 @@ function buildStopsFromItinerary(
   return stops.map(([number, item], index) => {
     const placeKey = item.place.split(" ·")[0].trim();
     const geocoded = geocodedPlaces.get(placeKey);
-    const lat = geocoded?.latitude ?? fallbackLat;
-    const lng = geocoded?.longitude ?? fallbackLng;
+    const lat = item.lat ?? geocoded?.latitude ?? fallbackLat;
+    const lng = item.lng ?? geocoded?.longitude ?? fallbackLng;
 
     const angle =
       (index / Math.max(count - 1, 1)) * Math.PI * 0.6 - Math.PI * 0.3;
@@ -116,6 +118,7 @@ function useGeocodedPlaces(
     const cache = new Map<string, GeocodedPlace>();
     const placeEntries = new Map<string, { kind: string; title: string }>();
     for (const item of day.items) {
+      if (item.lat !== undefined && item.lng !== undefined) continue;
       const name = item.place.split(" ·")[0].trim();
       if (name) placeEntries.set(name, { kind: item.kind, title: item.title });
     }
@@ -191,36 +194,110 @@ export default function Home() {
   );
   const geocodedPlaces = useGeocodedPlaces(itinerary, selectedDay, profile);
 
-  const activeChange = useMemo(
-    () =>
-      replanMode === "rain"
-        ? {
-            label: "WEATHER SHIFT",
-            prompt: "It's raining.",
-            from: "15:00 · Outdoor attraction",
-            to: "15:15 · Indoor museum",
-            note: "TripMind protected the rest of your afternoon.",
-          }
-        : {
-            label: "CONSTRAINT SHIFT",
-            prompt: "Reduce travel time.",
-            from: "14:00 · Lunch in Baixa",
-            to: "13:30 · Lunch in Alfama",
-            note: "One small reroute saves 18 minutes.",
-          },
-    [replanMode],
-  );
+  const [activeChange, setActiveChange] = useState({
+    label: "WEATHER SHIFT",
+    prompt: "It's raining.",
+    from: "Outdoor stop",
+    to: "Indoor alternative",
+    note: "TripMind protected the rest of your afternoon.",
+  });
 
-  const handlePlanComplete = (nextProfile: TripProfile) => {
+  const handlePlanComplete = async (nextProfile: TripProfile) => {
     setProfile(nextProfile);
-    setItinerary(baseItinerary);
     setSelectedDay(0);
+
+    
+    if (
+      nextProfile.destinationLatitude !== undefined &&
+      nextProfile.destinationLongitude !== undefined
+    ) {
+      try {
+        const params = new URLSearchParams({
+          lat: String(nextProfile.destinationLatitude),
+          lon: String(nextProfile.destinationLongitude),
+          radius: "6000",
+        });
+        const response = await fetch(`/api/places?${params.toString()}`);
+        if (response.ok) {
+          const data = (await response.json()) as { places?: OverpassPlace[] };
+          if (data.places && data.places.length > 0) {
+            const realItinerary = buildItineraryFromPlaces(
+              data.places,
+              nextProfile,
+            );
+            if (realItinerary.length > 0) {
+              setItinerary(realItinerary);
+              window.setTimeout(() => scrollToSection("itinerary"), 120);
+              return;
+            }
+          }
+        }
+      } catch (error) {
+        console.error("Failed to fetch real places:", error);
+      }
+    }
+
+    
     window.setTimeout(() => scrollToSection("itinerary"), 120);
   };
 
   const handleReplan = (mode: "rain" | "distance") => {
     setReplanMode(mode);
-    setItinerary(mode === "rain" ? rainItinerary : shortRouteItinerary);
+    if (mode === "rain") {
+      const dayIndex = selectedDay;
+      if (itinerary === baseItinerary) {
+        setItinerary(rainItinerary);
+      } else {
+        setItinerary((prev) =>
+          prev.map((day, di) => {
+            if (di !== dayIndex) return day;
+            return {
+              ...day,
+              items: day.items.map((item) =>
+                item.kind === "nature"
+                  ? { ...item, title: "Indoor alternative", kind: "culture", place: `${item.place} (covered/indoor pick)` }
+                  : item,
+              ),
+            };
+          }),
+        );
+      }
+      const day = itinerary[dayIndex] ?? itinerary[0];
+      const outdoor = day?.items.find((i) => i.kind === "nature");
+      setActiveChange({
+        label: "WEATHER SHIFT",
+        prompt: "It's raining.",
+        from: outdoor ? `${outdoor.time} · ${outdoor.place.split(" ·")[0].trim()}` : "Outdoor stop",
+        to: "Indoor alternative",
+        note: "TripMind protected the rest of your afternoon.",
+      });
+    } else {
+      if (itinerary === baseItinerary) {
+        setItinerary(shortRouteItinerary);
+      } else {
+        const dayIndex = selectedDay;
+        setItinerary((prev) =>
+          prev.map((day, di) => {
+            if (di !== dayIndex) return day;
+            return {
+              ...day,
+              items: day.items.map((item, idx) =>
+                idx === 0
+                  ? item
+                  : { ...item, travelFromPrevious: item.travelFromPrevious ? "8 min walk" : item.travelFromPrevious },
+              ),
+            };
+          }),
+        );
+      }
+      setActiveChange({
+        label: "CONSTRAINT SHIFT",
+        prompt: "Reduce travel time.",
+        from: "Current route",
+        to: "Shorter route",
+        note: "One small reroute saves time.",
+      });
+    }
     setSelectedDay(0);
   };
 
@@ -412,7 +489,7 @@ export default function Home() {
             </span>
             <span className="kicker-rule" />
             <span className="kicker-status">
-              <span className="live-dot" /> MOCK DATA / READY TO CONNECT
+               <span className="live-dot" /> {itinerary === baseItinerary ? "DEMO DATA / LISBON PREVIEW" : "LIVE OPENSTREETMAP DATA"}
             </span>
           </div>
           <div className="results-heading">
